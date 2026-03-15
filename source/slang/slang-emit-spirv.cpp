@@ -6557,22 +6557,31 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         SpvBuiltIn builtinName;
         SpvStorageClass storageClass = SpvStorageClassInput;
         bool flat = false;
+        bool volatile_ = false;
         BuiltinSpvVarKey() = default;
-        BuiltinSpvVarKey(SpvBuiltIn builtin, SpvStorageClass storageClass, bool isFlat)
-            : builtinName(builtin), storageClass(storageClass), flat(isFlat)
+        BuiltinSpvVarKey(
+            SpvBuiltIn builtin,
+            SpvStorageClass storageClass,
+            bool isFlat,
+            bool isVolatile = false)
+            : builtinName(builtin)
+            , storageClass(storageClass)
+            , flat(isFlat)
+            , volatile_(isVolatile)
         {
         }
         bool operator==(const BuiltinSpvVarKey& other) const
         {
             return builtinName == other.builtinName && storageClass == other.storageClass &&
-                   flat == other.flat;
+                   flat == other.flat && volatile_ == other.volatile_;
         }
         HashCode getHashCode() const
         {
             return combineHash(
                 Slang::getHashCode(builtinName),
                 Slang::getHashCode(storageClass),
-                Slang::getHashCode(flat));
+                Slang::getHashCode(flat),
+                Slang::getHashCode(volatile_));
         }
     };
     Dictionary<BuiltinSpvVarKey, SpvInst*> m_builtinGlobalVars;
@@ -6618,6 +6627,53 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         return false;
     }
 
+    bool needVolatileDecorationForBuiltinVar(SpvBuiltIn builtinVal, IRInst* irInst)
+    {
+        if (m_memoryModel == SpvMemoryModelVulkan)
+            return false;
+
+        bool needsVolatileInRT = false;
+        bool needsVolatileInIntersection = false;
+
+        switch (builtinVal)
+        {
+        case SpvBuiltInSubgroupLocalInvocationId:
+        case SpvBuiltInSubgroupSize:
+        case SpvBuiltInSubgroupEqMask:
+        case SpvBuiltInSubgroupGeMask:
+        case SpvBuiltInSubgroupGtMask:
+        case SpvBuiltInSubgroupLeMask:
+        case SpvBuiltInSubgroupLtMask:
+        case SpvBuiltInSMIDNV:
+        case SpvBuiltInWarpIDNV:
+            needsVolatileInRT = true;
+            break;
+        case SpvBuiltInRayTmaxKHR:
+            needsVolatileInIntersection = true;
+            break;
+        default:
+            return false;
+        }
+
+        if (needsVolatileInRT)
+        {
+            auto* refSet = m_referencingEntryPoints.tryGetValue(irInst);
+            if (!refSet)
+                return false;
+            for (auto ep : *refSet)
+            {
+                if (auto d = ep->findDecoration<IREntryPointDecoration>())
+                    if (isRaytracingStage(d->getProfile().getStage()))
+                        return true;
+            }
+        }
+        if (needsVolatileInIntersection)
+        {
+            return isInstUsedInStage(irInst, Stage::Intersection);
+        }
+        return false;
+    }
+
     SpvInst* getBuiltinGlobalVar(IRType* type, SpvBuiltIn builtinVal, IRInst* irInst)
     {
         SpvInst* result = nullptr;
@@ -6625,7 +6681,8 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         SLANG_ASSERT(ptrType && "`getBuiltinGlobalVar`: `type` must be ptr type.");
         auto storageClass = addressSpaceToStorageClass(ptrType->getAddressSpace());
         bool isFlat = needFlatDecorationForBuiltinVar(irInst);
-        auto key = BuiltinSpvVarKey(builtinVal, storageClass, isFlat);
+        bool isVolatile = needVolatileDecorationForBuiltinVar(builtinVal, irInst);
+        auto key = BuiltinSpvVarKey(builtinVal, storageClass, isFlat, isVolatile);
         if (m_builtinGlobalVars.tryGetValue(key, result))
         {
             return result;
@@ -6660,6 +6717,15 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
             _maybeEmitInterpolationModifierDecoration(
                 IRInterpolationMode::NoInterpolation,
                 getID(varInst));
+        }
+
+        if (isVolatile)
+        {
+            emitOpDecorate(
+                getSection(SpvLogicalSectionID::Annotations),
+                nullptr,
+                varInst,
+                SpvDecorationVolatile);
         }
 
         return varInst;
